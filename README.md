@@ -43,6 +43,10 @@ The trained tables behind the numbers above are attached to the [release](https:
 
 This is not meant for abuse, so no interface that could be applied to the real game is included.
 
+## Aside
+
+I haven't posted benchmarks at deeper search because I couldn't be bothered, but search is very efficient here. The rate of reaching 12288 is much better than the numbers above, and my guess is that this is because the conditional probabilities along the Markov chain can be computed exactly.
+
 ## License
 
 Apache-2.0
@@ -82,3 +86,7 @@ Apache-2.0
 ## 범위
 
 어뷰징 용도가 아니라서 실제 게임에 적용 가능한 인터페이스는 제외한다.
+
+## 여담
+
+탐색을 깊게 한 벤치마크는 귀찮아서 안 올리지만, 탐색 효율이 매우 좋다. 12288 도달 효율은 명시한 것보다 훨씬 좋으며, 아마도 마르코프 체인으로 이어지는 조건부확률이 확실하게 계산되기 때문이라고 추정 중이다.
