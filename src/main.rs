@@ -155,40 +155,6 @@ fn selftest() {
     println!("selftest ok");
 }
 
-/// Reads positions from stdin, one per line, and answers with a move.
-/// Line: 16 tile values row by row (0 = empty) | candidate values of the tile shown |
-/// deck cards left after that tile was drawn (ones twos threes) | plies
-/// Answer: U, D, L or R and the value, or "none" when no move is legal.
-fn serve(weights: &str, late: Option<&str>) {
-    use std::io::{BufRead, Write};
-    let mut net = tdl::Net::load(weights).expect("could not load weights");
-    if let Some(p) = late {
-        net.late = Some(Box::new(tdl::Net::load(p).expect("could not load late-stage weights")));
-    }
-    println!("ready");
-    std::io::stdout().flush().unwrap();
-    let code = |v: u32| -> u8 { if v < 3 { v as u8 } else { (v / 3).trailing_zeros() as u8 + 3 } };
-    for line in std::io::stdin().lock().lines() {
-        let line = line.unwrap();
-        let parts: Vec<Vec<u32>> = line.split('|').map(|p| p.split_whitespace().filter_map(|x| x.parse().ok()).collect()).collect();
-        if parts.len() != 4 || parts[0].len() != 16 || parts[1].is_empty() || parts[2].len() != 3 || parts[3].len() != 1 {
-            println!("error bad line");
-        } else {
-            let mut b = 0u64;
-            for (i, &v) in parts[0].iter().enumerate() {
-                b |= (code(v) as u64) << (4 * i);
-            }
-            let hint: Vec<u8> = parts[1].iter().map(|&v| code(v)).collect();
-            let deck = [parts[2][0] as u8, parts[2][1] as u8, parts[2][2] as u8];
-            match net.search_par(b, &hint, deck, parts[3][0]) {
-                Some((dir, q)) => println!("{} {:.0}", ["U", "D", "L", "R"][dir as usize], q),
-                None => println!("none"),
-            }
-        }
-        std::io::stdout().flush().unwrap();
-    }
-}
-
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     let num = |i: usize, d: u64| a.get(i).and_then(|s| s.parse().ok()).unwrap_or(d);
@@ -207,7 +173,6 @@ fn main() {
                 Res { score, top, moves, bonus }
             });
         }
-        Some("serve") => serve(a.get(2).map(|s| s.as_str()).unwrap_or("weights.bin"), a.get(3).map(|s| s.as_str())),
         Some("collect") => {
             let net = tdl::Net::load("weights.bin").expect("could not load weights");
             tdl::collect(&net, num(2, 10000), num(3, 2) as u32, num(4, 5_000_000), a.get(5).map(|s| s.as_str()).unwrap_or("starts.bin"));
@@ -233,6 +198,6 @@ fn main() {
             println!("moves {}  mean {:.3}s  median {:.3}s  p90 {:.3}s  max {:.3}s  top {}", n, times.iter().sum::<f64>() / n as f64, times[n / 2], times[n * 9 / 10], times[n - 1], value(max_code(g.board)));
         }
         Some("train") => tdl::train(num(2, 300), num(3, 1), a.get(4).map(|s| s.as_str()).unwrap_or("weights.bin"), a.get(5).map(|s| s.as_str())),
-        _ => println!("tile3 selftest | random [games] [seed] | play [games] [depth] [seed] | train [seconds] [seed] [out] [resume-from] | bench [games] [plies] [seed] [weights] [late weights] | timing [plies] [moves] | serve [weights] [late weights] | collect [games] [plies] [seed] [out] | train-late [seconds] [seed] [out]"),
+        _ => println!("tile3 selftest | random [games] [seed] | play [games] [depth] [seed] | train [seconds] [seed] [out] [resume-from] | bench [games] [plies] [seed] [weights] [late weights] | timing [plies] [moves] | collect [games] [plies] [seed] [out] | train-late [seconds] [seed] [out]"),
     }
 }
