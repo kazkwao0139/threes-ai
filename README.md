@@ -26,6 +26,25 @@ In the real game, with search depth 4-6: best score 810,261 (6144) from a normal
 
 Training longer (3 h + 1 h) made play after 6144 worse (12288 rate 6.4% → 2.2% on the same 360 games, measured before the rule correction).
 
+## Exact solution of small boards
+
+`small` solves the same game exactly on a small board: the greatest probability of ever making a given tile from a random start, over all strategies. Every move adds a tile, so no position repeats, and the positions can be filled in once each from the heaviest down. Board symmetries and the 1↔2 swap cut the table 16-fold (8-fold on 2×4).
+
+| Target | 3×3 | 2×4 |
+|---|---|---|
+| 48 | 100% | 99.99% |
+| 96 | 99.84% | 91.61% |
+| 192 | 84.65% | 33.57% |
+| 384 | 22.75% | 0.33% |
+| 768 | | 0 |
+
+3×3 to 384 takes 109 s and 17.8 GB on the same laptop. Targets of 96 and above use an independent 1/21 bonus chance per draw, not the block rule above, so they are approximate for the real game.
+
+```
+cargo build --release
+./target/release/small 3 3 9     # rows, columns, target code (7 = 48, 8 = 96, 9 = 192, 10 = 384)
+```
+
 ## Usage
 
 ```
@@ -82,6 +101,20 @@ Apache-2.0
 실제 게임에서는 탐색 깊이 4~6으로 일반 시작 최고 810,261점(6144), 높은 타일에서 시작한 두 판(768, 1536)은 둘 다 12288을 만들었다.
 
 학습을 3시간 + 1시간으로 늘리면 6144 이후가 오히려 나빠졌다(같은 360판에서 12288 도달 6.4% → 2.2%, 규칙을 고치기 전에 잰 값).
+
+## 작은 판의 정확한 풀이
+
+`small`은 같은 게임을 작은 판에서 정확히 푼다. 무작위 시작에서 주어진 타일을 한 번이라도 만들 확률의, 모든 전략에 대한 최댓값이다. 수를 둘 때마다 타일이 하나 들어오므로 같은 판이 다시 나오지 않고, 무거운 판부터 내려오며 각 판을 한 번씩만 채우면 된다. 판의 대칭과 1↔2 맞바꿈으로 표가 16분의 1(2×4는 8분의 1)로 줄어든다.
+
+| 목표 | 3×3 | 2×4 |
+|---|---|---|
+| 48 | 100% | 99.99% |
+| 96 | 99.84% | 91.61% |
+| 192 | 84.65% | 33.57% |
+| 384 | 22.75% | 0.33% |
+| 768 | | 0 |
+
+3×3에서 384까지는 같은 노트북으로 109초, 17.8GB가 든다. 96 이상 목표는 위의 묶음 규칙이 아니라 뽑을 때마다 독립 1/21인 보너스로 풀어서, 실제 게임에 대해서는 근사값이다.
 
 ## 실행
 
