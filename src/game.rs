@@ -12,9 +12,14 @@ use std::sync::OnceLock;
 
 pub type Board = u64;
 
-/// Chance that a bonus tile replaces the deck draw once the top tile is 48 or more.
-/// The reference implementation uses 1/24; 1/21 is the figure usually quoted for the original.
-pub const P_BONUS: f64 = 1.0 / 21.0;
+/// Bonus tiles (possible once the top tile is 48 or more) average one draw in 21.
+/// Measured on the real game (13,035 recorded moves): the draws after the first move come in
+/// blocks of 21, each block holds exactly one bonus tile at a uniformly random place, the first
+/// block has none, and a bonus whose turn comes while the top tile is under 48 is skipped.
+/// (The reference implementation rolls 1/24 independently on every draw; that is not what the
+/// game does: 379 blocks observed, 370 with exactly one bonus, none with two, the 9 empty ones
+/// all first blocks or under 48.)
+pub const BONUS_BLOCK: u32 = 21;
 /// Lowest top-tile code (48) at which bonus tiles appear.
 pub const BONUS_MIN_MAX: u8 = 7;
 
@@ -185,9 +190,6 @@ impl Rng {
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
-    pub fn f64(&mut self) -> f64 {
-        (self.next() >> 11) as f64 / (1u64 << 53) as f64
-    }
     pub fn below(&mut self, n: u32) -> u32 {
         ((self.next() >> 32) * n as u64 >> 32) as u32
     }
@@ -215,6 +217,9 @@ pub struct Game {
     pub moves: u32,
     pub bonus_tiles: u32,
     pub rng: Rng,
+    /// Draws made after a move so far, and the place of the bonus tile in the current block of 21.
+    pub draws: u32,
+    pub bonus_at: u32,
 }
 
 impl Game {
@@ -236,19 +241,57 @@ impl Game {
         for &c in &cards[9..] {
             deck[c as usize - 1] += 1;
         }
-        let mut g = Game { board, deck, hint: Hint { vals: [0; 3], n: 0 }, moves: 0, bonus_tiles: 0, rng };
-        g.draw_hint();
+        let mut g = Game { board, deck, hint: Hint { vals: [0; 3], n: 0 }, moves: 0, bonus_tiles: 0, rng, draws: 0, bonus_at: 0 };
+        g.draw_card();
+        g
+    }
+
+    /// The game's "start from a high tile" option as observed in the real game (three starts
+    /// out of three): the high tile in the top-right corner, eight deck cards on random other cells.
+    pub fn new_from(seed: u64, top: u8) -> Game {
+        let mut rng = Rng::new(seed);
+        let mut cards: Vec<u8> = [1u8, 2, 3].iter().flat_map(|&c| [c; 4]).collect();
+        for i in (1..cards.len()).rev() {
+            cards.swap(i, rng.below(i as u32 + 1) as usize);
+        }
+        const CORNER: u32 = 3; // row 0, column 3
+        let mut cells: Vec<u32> = (0..16).filter(|&c| c != CORNER).collect();
+        for i in (1..cells.len()).rev() {
+            cells.swap(i, rng.below(i as u32 + 1) as usize);
+        }
+        let mut board = (top as u64) << (4 * CORNER);
+        for k in 0..8 {
+            board |= (cards[k] as u64) << (4 * cells[k]);
+        }
+        let mut deck = [0u8; 3];
+        for &c in &cards[8..] {
+            deck[c as usize - 1] += 1;
+        }
+        let mut g = Game { board, deck, hint: Hint { vals: [0; 3], n: 0 }, moves: 0, bonus_tiles: 0, rng, draws: 0, bonus_at: 0 };
+        g.draw_card();
         g
     }
 
     /// A game picked up mid-way: the board, the cards left after the shown tile was drawn, and that tile.
     pub fn from_state(board: Board, deck: [u8; 3], hint: Hint, seed: u64) -> Game {
-        Game { board, deck, hint, moves: 0, bonus_tiles: 0, rng: Rng::new(seed) }
+        // the place inside the bonus block is unknown when resuming: start at a random one
+        let mut rng = Rng::new(seed);
+        let draws = BONUS_BLOCK + rng.below(BONUS_BLOCK);
+        let bonus_at = rng.below(BONUS_BLOCK);
+        Game { board, deck, hint, moves: 0, bonus_tiles: 0, rng, draws, bonus_at }
     }
 
+    /// The draw made after a move: a bonus tile if this is the bonus place of the current block
+    /// of 21 (never in the first block, and only with a 48 on the board), otherwise a deck card.
     fn draw_hint(&mut self) {
         let max = max_code(self.board);
-        if max >= BONUS_MIN_MAX && self.rng.f64() < P_BONUS {
+        let place = self.draws % BONUS_BLOCK;
+        if place == 0 {
+            self.bonus_at = self.rng.below(BONUS_BLOCK);
+        }
+        let due = self.draws >= BONUS_BLOCK && place == self.bonus_at;
+        self.draws += 1;
+        if max >= BONUS_MIN_MAX && due {
             self.bonus_tiles += 1;
             self.hint = if max <= 9 {
                 let mut h = Hint { vals: [0; 3], n: 0 };
@@ -263,6 +306,24 @@ impl Game {
             };
             return;
         }
+        self.draw_card();
+    }
+
+    /// What a player who counted the draws knows before the next draw: whether the current
+    /// block's bonus place has passed (always so in the first block), and the draws left in it.
+    pub fn bonus_count(&self) -> (bool, u8) {
+        let place = self.draws % BONUS_BLOCK;
+        let m = (BONUS_BLOCK - place) as u8;
+        if self.draws < BONUS_BLOCK {
+            (true, m)
+        } else if place == 0 {
+            (false, m)
+        } else {
+            (self.bonus_at < place, m)
+        }
+    }
+
+    fn draw_card(&mut self) {
         let mut left = self.deck.iter().map(|&c| c as u32).sum::<u32>();
         if left == 0 {
             self.deck = [4; 3];

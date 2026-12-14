@@ -17,12 +17,14 @@ Simulator, the same 360 games (20 min of training + 15 min for the late table, 1
 
 | Search depth | Mean score | Reached 6144 | Reached 12288 |
 |---|---|---|---|
-| 2 | 371,982 | 25.3% | 2.2% |
-| 3 | 476,148 | 35.6% | 6.4% |
+| 2 | 392,154 | 28.6% | 1.9% |
+| 3 | 504,305 | 41.9% | 5.6% |
 
-In the real game, with search depth 4-6: best score 810,261 (6144) from a normal start, and one 12288 from a game started at 768.
+The simulator's bonus tile rule was wrong and has been corrected. It rolled 1/21 independently on every draw; the real game deals exactly one bonus tile in every block of 21 draws (checked on 13,035 recorded moves of the real game: 379 blocks, none with two). The search now counts this: the chance of a bonus tile on the next draw is 0 once the block's bonus has come, otherwise 1 / (draws left in the block). The game also ends when a 12288 is made. The numbers above are with the corrected rule; before the correction they were 371,982 / 25.3% / 2.2% and 476,148 / 35.6% / 6.4%. The released tables are unchanged (trained under the old rule).
 
-Training longer (3 h + 1 h) made play after 6144 worse (12288 rate 6.4% → 2.2% on the same 360 games).
+In the real game, with search depth 4-6: best score 810,261 (6144) from a normal start, and a 12288 from each of the two games started from a high tile (768 and 1536).
+
+Training longer (3 h + 1 h) made play after 6144 worse (12288 rate 6.4% → 2.2% on the same 360 games, measured before the rule correction).
 
 ## Usage
 
@@ -72,12 +74,14 @@ Apache-2.0
 
 | 탐색 깊이 | 평균 점수 | 6144 도달 | 12288 도달 |
 |---|---|---|---|
-| 2 | 371,982 | 25.3% | 2.2% |
-| 3 | 476,148 | 35.6% | 6.4% |
+| 2 | 392,154 | 28.6% | 1.9% |
+| 3 | 504,305 | 41.9% | 5.6% |
 
-실제 게임에서는 탐색 깊이 4~6으로 일반 시작 최고 810,261점(6144), 768에서 시작한 판에서 12288을 한 번 만들었다.
+시뮬레이터의 보너스 타일 규칙이 틀려 있어서 고쳤다. 뽑을 때마다 독립으로 1/21을 굴렸는데, 실제 게임은 21번 뽑는 묶음마다 보너스 타일을 정확히 한 번 준다(실제 게임 기록 13,035수로 확인: 379묶음 중 두 번 나온 묶음 없음). 탐색도 이걸 센다. 다음 뽑기가 보너스일 확률은 이번 묶음의 보너스가 이미 나왔으면 0, 아니면 1 / (묶음에 남은 뽑기 수)다. 12288을 만들면 게임이 끝나는 것도 반영했다. 위 표는 고친 규칙 기준이고, 고치기 전에는 371,982 / 25.3% / 2.2%, 476,148 / 35.6% / 6.4%였다. 릴리스의 표는 그대로다(옛 규칙에서 학습).
 
-학습을 3시간 + 1시간으로 늘리면 6144 이후가 오히려 나빠졌다(같은 360판에서 12288 도달 6.4% → 2.2%).
+실제 게임에서는 탐색 깊이 4~6으로 일반 시작 최고 810,261점(6144), 높은 타일에서 시작한 두 판(768, 1536)은 둘 다 12288을 만들었다.
+
+학습을 3시간 + 1시간으로 늘리면 6144 이후가 오히려 나빠졌다(같은 360판에서 12288 도달 6.4% → 2.2%, 규칙을 고치기 전에 잰 값).
 
 ## 실행
 

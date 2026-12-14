@@ -58,6 +58,49 @@ pub fn swap12(b: Board) -> Board {
     b ^ (m * 3)
 }
 
+/// What is known about the next bonus tile. The game deals bonus tiles one per block of 21
+/// draws, so counting gives the exact chance for the next draw: 0 once this block's bonus place
+/// has passed, otherwise 1 / (draws left in the block).
+#[derive(Clone, Copy)]
+pub struct Bk {
+    /// The bonus place of the current block has passed.
+    pub seen: bool,
+    /// Draws left in the current block, the next draw included (1..=21).
+    pub m: u8,
+    /// How many more draws of the lookahead still open a bonus branch.
+    pub look: u8,
+}
+
+impl Bk {
+    pub fn new(seen: bool, m: u8) -> Bk {
+        Bk { seen, m: m.clamp(1, 21), look: bonus_look() }
+    }
+
+    /// Chance that the next draw is this block's bonus place.
+    fn p(&self) -> f32 {
+        if self.look == 0 || self.seen {
+            0.0
+        } else {
+            1.0 / self.m as f32
+        }
+    }
+
+    /// The state one draw later; `now` says that draw was the bonus place.
+    fn next(&self, now: bool) -> Bk {
+        if self.m <= 1 {
+            Bk { seen: false, m: 21, look: self.look.saturating_sub(1) }
+        } else {
+            Bk { seen: self.seen || now, m: self.m - 1, look: self.look.saturating_sub(1) }
+        }
+    }
+}
+
+/// Lookahead draws that open a bonus branch (BONUS_LOOK in the environment; 0 turns counting off).
+pub fn bonus_look() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("BONUS_LOOK").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
+}
+
 impl Net {
     pub fn new(learn: bool) -> Net {
         let n = 4 * TSIZE + DECK_SIZE;
@@ -138,6 +181,9 @@ impl Net {
     /// Best move for the tile shown, and its value: the average over entry lines and candidate
     /// tiles of (score gained + value after). None if no move is legal.
     pub fn best(&self, b: Board, hint: &[u8], deck_after: [u8; 3]) -> Option<(u8, f32)> {
+        if max_code(b) >= 15 {
+            return None; // the game ends when a 12288 is made
+        }
         let s0 = score(b) as f32;
         let mut out: Option<(u8, f32)> = None;
         for dir in 0..4u8 {
@@ -166,12 +212,22 @@ impl Net {
     }
 
     /// Score still to be gained from a position (after entry, before the next tile is shown),
-    /// looking `plies` further moves ahead: average over the next deck card of the best move.
-    /// Bonus tiles are left out of the lookahead.
-    fn ahead(&self, b: Board, deck: [u8; 3], plies: u32) -> f32 {
+    /// looking `plies` further moves ahead: average over the next draw of the best move.
+    /// The draw is a deck card, or with the counted chance `bk` a bonus tile.
+    fn ahead(&self, b: Board, deck: [u8; 3], plies: u32, bk: Bk) -> f32 {
         if plies == 0 {
             return self.value(b, deck);
         }
+        let p = if max_code(b) >= BONUS_MIN_MAX { bk.p() } else { 0.0 };
+        let cards = self.ahead_cards(b, deck, plies, bk.next(false));
+        if p == 0.0 {
+            return cards;
+        }
+        (1.0 - p) * cards + p * self.ahead_bonus(b, deck, plies, bk.next(true))
+    }
+
+    /// The deck-card part of `ahead`; `bk` is the counting state after this draw.
+    fn ahead_cards(&self, b: Board, deck: [u8; 3], plies: u32, bk: Bk) -> f32 {
         let deck = deck_norm(deck);
         let left: f32 = deck.iter().map(|&c| c as f32).sum();
         let s0 = score(b) as f32;
@@ -193,7 +249,7 @@ impl Net {
                 for i in 0..4u8 {
                     if mask & (1 << i) != 0 {
                         let b2 = nb | (c as u64 + 1) << entry_shift(dir, i);
-                        q += score(b2) as f32 - s0 + self.ahead(b2, d, plies - 1);
+                        q += score(b2) as f32 - s0 + self.ahead(b2, d, plies - 1, bk);
                         n += 1.0;
                     }
                 }
@@ -207,8 +263,49 @@ impl Net {
         total
     }
 
+    /// The bonus-tile part of `ahead`: average over the tiles the game can show (one to three
+    /// values, the player sees them but not which one comes) of the best move. A bonus tile
+    /// does not use up a deck card.
+    fn ahead_bonus(&self, b: Board, deck: [u8; 3], plies: u32, bk: Bk) -> f32 {
+        let max = max_code(b);
+        let s0 = score(b) as f32;
+        let moves: Vec<(u8, Board, u8)> = (0..4u8).map(|d| (d, mv(b, d))).filter(|x| x.1 .1 != 0).map(|(d, (nb, mask))| (d, nb, mask)).collect();
+        if moves.is_empty() {
+            return 0.0;
+        }
+        // value of every (move, tile code) pair that can occur, averaged over the entry lines
+        let (lo, hi) = (4u8, max - 3);
+        let mut val = [[0f32; 16]; 4];
+        for &(dir, nb, mask) in &moves {
+            for v in lo..=hi {
+                let (mut q, mut n) = (0.0f32, 0.0f32);
+                for i in 0..4u8 {
+                    if mask & (1 << i) != 0 {
+                        let b2 = nb | (v as u64) << entry_shift(dir, i);
+                        q += score(b2) as f32 - s0 + self.ahead(b2, deck, plies - 1, bk);
+                        n += 1.0;
+                    }
+                }
+                val[dir as usize][v as usize] = q / n;
+            }
+        }
+        let best_for = |vals: std::ops::RangeInclusive<u8>| -> f32 {
+            let k = vals.clone().count() as f32;
+            moves.iter().map(|&(dir, _, _)| vals.clone().map(|v| val[dir as usize][v as usize]).sum::<f32>() / k).fold(f32::MIN, f32::max)
+        };
+        if max <= 9 {
+            best_for(lo..=hi)
+        } else {
+            // the shown triple (top-2, top-1, top) with top uniform in 6..=max-3
+            (6..=hi).map(|top| best_for(top - 2..=top)).sum::<f32>() / (hi - 5) as f32
+        }
+    }
+
     /// Move choice with lookahead: `plies` moves beyond the one being chosen.
-    pub fn search(&self, b: Board, hint: &[u8], deck_after: [u8; 3], plies: u32) -> Option<u8> {
+    pub fn search(&self, b: Board, hint: &[u8], deck_after: [u8; 3], plies: u32, bk: Bk) -> Option<u8> {
+        if max_code(b) >= 15 {
+            return None; // the game ends when a 12288 is made
+        }
         let s0 = score(b) as f32;
         let mut out: Option<(u8, f32)> = None;
         for dir in 0..4u8 {
@@ -223,7 +320,7 @@ impl Net {
                 }
                 for &v in hint {
                     let b2 = nb | (v as u64) << entry_shift(dir, i);
-                    q += score(b2) as f32 - s0 + self.ahead(b2, deck_after, plies);
+                    q += score(b2) as f32 - s0 + self.ahead(b2, deck_after, plies, bk);
                     n += 1.0;
                 }
             }
@@ -236,7 +333,10 @@ impl Net {
 
     /// Same choice as `search`, with the positions after the first move evaluated on separate
     /// threads. Returns the move and its value.
-    pub fn search_par(&self, b: Board, hint: &[u8], deck_after: [u8; 3], plies: u32) -> Option<(u8, f32)> {
+    pub fn search_par(&self, b: Board, hint: &[u8], deck_after: [u8; 3], plies: u32, bk: Bk) -> Option<(u8, f32)> {
+        if max_code(b) >= 15 {
+            return None; // the game ends when a 12288 is made
+        }
         let s0 = score(b) as f32;
         let mut kids: Vec<(u8, Board)> = Vec::new();
         for dir in 0..4u8 {
@@ -253,12 +353,12 @@ impl Net {
             return None;
         }
         if plies >= 2 && std::env::var_os("NARROW").is_none() {
-            return self.search_wide(s0, &kids, deck_after, plies);
+            return self.search_wide(s0, &kids, deck_after, plies, bk);
         }
         let vals: Vec<f32> = std::thread::scope(|s| {
             let hs: Vec<_> = kids
                 .iter()
-                .map(|&(_, b2)| s.spawn(move || score(b2) as f32 - s0 + self.ahead(b2, deck_after, plies)))
+                .map(|&(_, b2)| s.spawn(move || score(b2) as f32 - s0 + self.ahead(b2, deck_after, plies, bk)))
                 .collect();
             hs.into_iter().map(|h| h.join().unwrap()).collect()
         });
@@ -280,7 +380,8 @@ impl Net {
 
     /// Deep searches: the tree is opened one more level (next card, move, entry line) so there
     /// are enough separate pieces for every core, and threads take pieces from a shared counter.
-    fn search_wide(&self, s0: f32, kids: &[(u8, Board)], deck_after: [u8; 3], plies: u32) -> Option<(u8, f32)> {
+    fn search_wide(&self, s0: f32, kids: &[(u8, Board)], deck_after: [u8; 3], plies: u32, bk: Bk) -> Option<(u8, f32)> {
+        let after_card = bk.next(false);
         let deck = deck_norm(deck_after);
         let left: f32 = deck.iter().map(|&c| c as f32).sum();
         // (kid, card, direction, board, deck after the card)
@@ -316,7 +417,7 @@ impl Net {
                                 return out;
                             }
                             let (_, _, _, b3, d) = tasks[t];
-                            out.push((t, score(b3) as f32 + self.ahead(b3, d, plies - 1)));
+                            out.push((t, score(b3) as f32 + self.ahead(b3, d, plies - 1, after_card)));
                         }
                     })
                 })
@@ -334,6 +435,17 @@ impl Net {
             q[k][c][dir] += vals[t];
             n[k][c][dir] += 1.0;
         }
+        // the bonus-tile part for each position after the first move, one thread per position
+        let after_bonus = bk.next(true);
+        let p_bonus: Vec<f32> = kids.iter().map(|&(_, b2)| if max_code(b2) >= BONUS_MIN_MAX { bk.p() } else { 0.0 }).collect();
+        let bonus: Vec<f32> = std::thread::scope(|s| {
+            let hs: Vec<_> = kids
+                .iter()
+                .zip(&p_bonus)
+                .map(|(&(_, b2), &p)| s.spawn(move || if p > 0.0 { self.ahead_bonus(b2, deck, plies, after_bonus) } else { 0.0 }))
+                .collect();
+            hs.into_iter().map(|h| h.join().unwrap()).collect()
+        });
         let mut out: Option<(u8, f32)> = None;
         for dir0 in 0..4u8 {
             let (mut sum, mut cnt) = (0.0f32, 0.0f32);
@@ -358,6 +470,7 @@ impl Net {
                     }
                     total += deck[c] as f32 / left * best.unwrap_or(0.0);
                 }
+                let total = (1.0 - p_bonus[k]) * total + p_bonus[k] * bonus[k];
                 sum += s2 - s0 + total;
                 cnt += 1.0;
             }
@@ -403,7 +516,7 @@ fn deck_before(g: &Game) -> [u8; 3] {
 /// Plays one game by the tables. With `learn`, every position's value is pulled toward the
 /// value of the move then chosen.
 pub fn play(net: &Net, seed: u64, learn: bool) -> (u32, u8, u32) {
-    let mut g = Game::new(seed);
+    let mut g = start_game(seed);
     loop {
         let before = deck_before(&g);
         match net.best(g.board, g.hint.slice(), g.deck) {
@@ -424,18 +537,66 @@ pub fn play(net: &Net, seed: u64, learn: bool) -> (u32, u8, u32) {
     (score(g.board), max_code(g.board), g.moves)
 }
 
+/// The bonus count of a simulated game, as a player who counted from the first move has it.
+pub fn bk_of(g: &Game) -> Bk {
+    let (seen, m) = g.bonus_count();
+    Bk::new(seen, m)
+}
+
+/// A new game; with START_CODE in the environment (12 = 1536, 11 = 768) it starts from that tile.
+pub fn start_game(seed: u64) -> Game {
+    match std::env::var("START_CODE").ok().and_then(|v| v.parse::<u8>().ok()) {
+        Some(c) => Game::new_from(seed, c),
+        None => Game::new(seed),
+    }
+}
+
 /// Plays one game with lookahead: `plies` extra moves on a crowded board (4 or fewer empty
 /// cells), one fewer otherwise.
 pub fn play_search(net: &Net, seed: u64, plies: u32) -> (u32, u8, u32, u32) {
-    let mut g = Game::new(seed);
+    let mut g = start_game(seed);
     loop {
         let p = if empties(g.board) <= 4 { plies } else { plies.saturating_sub(1) };
-        match net.search(g.board, g.hint.slice(), g.deck, p) {
+        match net.search(g.board, g.hint.slice(), g.deck, p, bk_of(&g)) {
             Some(dir) => g.step(dir),
             None => break,
         };
     }
     (score(g.board), max_code(g.board), g.moves, g.bonus_tiles)
+}
+
+/// Plays one game with the search depth used in real play: `base` plies, one more when 5 or fewer
+/// cells are empty, and one more again when a 6144 is on the board and 3 or fewer are empty.
+/// Stops as soon as a tile with code `stop` (15 = 12288) appears; pass 0 to play to the end.
+/// Returns score, top tile code, moves, bonus tiles, and whether it stopped on the target.
+/// `up` is called at the start and every time the top tile grows (top tile code, moves so far).
+/// With `par` the search itself runs on every core.
+/// `up(top, moves, board, grew)`: `grew` is true when the top tile just grew, false for the 100-move tick.
+/// The last element returned is the final board.
+pub fn play_deep(net: &Net, seed: u64, base: u32, stop: u8, par: bool, up: &dyn Fn(u8, u32, Board, bool)) -> (u32, u8, u32, u32, bool, Board) {
+    let mut g = start_game(seed);
+    let mut seen = 0u8;
+    loop {
+        if max_code(g.board) > seen {
+            seen = max_code(g.board);
+            if seen >= 10 || g.moves == 0 {
+                up(seen, g.moves, g.board, true);
+            }
+        } else if g.moves % 100 == 0 && g.moves > 0 {
+            up(seen, g.moves, g.board, false);
+        }
+        if stop != 0 && max_code(g.board) >= stop {
+            return (score(g.board), max_code(g.board), g.moves, g.bonus_tiles, true, g.board);
+        }
+        let e = empties(g.board);
+        let p = base + (e <= 5) as u32 + (max_code(g.board) >= 14 && e <= 3) as u32;
+        let pick = if par { net.search_par(g.board, g.hint.slice(), g.deck, p, bk_of(&g)).map(|x| x.0) } else { net.search(g.board, g.hint.slice(), g.deck, p, bk_of(&g)) };
+        match pick {
+            Some(dir) => g.step(dir),
+            None => break,
+        };
+    }
+    (score(g.board), max_code(g.board), g.moves, g.bonus_tiles, false, g.board)
 }
 
 #[derive(Default)]
@@ -493,7 +654,7 @@ pub fn collect(net: &Net, games: u64, plies: u32, seed0: u64, out: &str) {
                         break;
                     }
                     let p = if empties(g.board) <= 4 { plies } else { plies.saturating_sub(1) };
-                    match net.search(g.board, g.hint.slice(), g.deck, p) {
+                    match net.search(g.board, g.hint.slice(), g.deck, p, bk_of(&g)) {
                         Some(dir) => g.step(dir),
                         None => break,
                     };

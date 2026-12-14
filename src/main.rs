@@ -44,7 +44,8 @@ fn run(n: usize, depth: Option<u32>, seed0: u64) {
 }
 
 fn run_with(n: usize, seed0: u64, game: impl Fn(u64) -> Res + Sync) {
-    let threads = std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4).min(n.max(1));
+    // SEQ=1: one game at a time (the game's own search uses the cores)
+    let threads = if std::env::var_os("SEQ").is_some() { 1 } else { std::thread::available_parallelism().map(|x| x.get()).unwrap_or(4).min(n.max(1)) };
     let next = AtomicUsize::new(0);
     let out = Mutex::new(Vec::with_capacity(n));
     let t0 = Instant::now();
@@ -152,6 +153,57 @@ fn selftest() {
             assert_eq!(cnt[c] + g.deck[c], 4);
         }
     }
+    // bonus tiles: blocks of 21 draws after the first move, none in the first block, exactly one
+    // in every later block that was played with a 48 on the board throughout, never two
+    let (mut full, mut gaps) = (0u32, Vec::new());
+    for seed in 0..40u64 {
+        let mut g = Game::new(seed + 900);
+        let (mut in_block, mut eligible, mut draw, mut last) = (0u32, true, 0u32, None::<u32>);
+        loop {
+            let dirs: Vec<u8> = (0..4).filter(|&d| mv(g.board, d).1 != 0).collect();
+            if dirs.is_empty() || g.moves > 3000 {
+                break;
+            }
+            // keep the board alive with the old heuristic so games run long
+            let d = ai::choose(&g, 2).unwrap_or(dirs[0]);
+            let had48 = max_code(g.board) >= 7;
+            g.step(d);
+            let is_bonus = g.hint.vals[0] > 3;
+            // the tile now shown was the draw number `draw` (0-based) after a move
+            if draw % 21 == 0 {
+                in_block = 0;
+                eligible = true;
+            }
+            eligible &= max_code(g.board) >= 7 && had48;
+            if is_bonus {
+                in_block += 1;
+                assert!(draw >= 21, "bonus in the first block");
+                if let Some(l) = last {
+                    gaps.push(draw - l);
+                }
+                last = Some(draw);
+            }
+            if draw % 21 == 20 {
+                assert!(in_block <= 1, "two bonus tiles in a block");
+                if draw >= 41 && eligible {
+                    assert_eq!(in_block, 1, "a block played with a 48 on the board has no bonus");
+                    full += 1;
+                }
+            }
+            draw += 1;
+        }
+    }
+    assert!(full > 200, "too few full blocks checked: {}", full);
+    let mean = gaps.iter().sum::<u32>() as f64 / gaps.len() as f64;
+    assert!(gaps.iter().all(|&x| x >= 1 && x <= 41) && (mean - 21.0).abs() < 1.0, "bonus gaps: mean {}", mean);
+    // a start from a high tile puts it in the top-right corner
+    for seed in 0..50u64 {
+        let g = Game::new_from(seed, 12);
+        assert_eq!((g.board >> 12) & 15, 12);
+        assert_eq!((0..16).filter(|&i| (g.board >> (4 * i)) & 15 != 0).count(), 9);
+        assert_eq!(g.deck.iter().map(|&c| c as u32).sum::<u32>(), 3);
+    }
+    println!("bonus blocks checked: {} full blocks, {} gaps, mean gap {:.2}", full, gaps.len(), mean);
     println!("selftest ok");
 }
 
@@ -173,6 +225,38 @@ fn main() {
                 Res { score, top, moves, bonus }
             });
         }
+        Some("deep") => {
+            // deep [games] [first seed] [base plies] [weights] [late weights] [log file] [stop code, 15 = 12288, 0 = never]
+            // One game per core, each searching single-threaded. Every finished game is appended to the log at once.
+            let net = {
+                let mut net = tdl::Net::load(a.get(5).map(|s| s.as_str()).unwrap_or("weights.bin")).expect("could not load weights");
+                if let Some(p) = a.get(6) {
+                    net.late = Some(Box::new(tdl::Net::load(p).expect("could not load late-stage weights")));
+                }
+                net
+            };
+            let base = num(4, 4) as u32;
+            let stop = num(8, 15) as u8;
+            let log = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(a.get(7).map(|s| s.as_str()).unwrap_or("deep.log")).expect("could not open log"));
+            let t0 = Instant::now();
+            run_with(num(2, 100) as usize, num(3, 1), |seed| {
+                use std::io::Write;
+                let cells = |b: u64| (0..16).map(|i| value(((b >> (4 * i)) & 15) as u8).to_string()).collect::<Vec<_>>().join(" ");
+                let up = |top: u8, moves: u32, b: u64, grew: bool| {
+                    let mut f = log.lock().unwrap();
+                    // "up" = the top tile grew; "at" = a tick every 100 moves. Both carry the board, row by row.
+                    writeln!(f, "{} seed {} top {} moves {} minutes {:.1} board {}", if grew { "up" } else { "at" }, seed, value(top), moves, t0.elapsed().as_secs_f64() / 60.0, cells(b)).unwrap();
+                    f.flush().unwrap();
+                };
+                let (score, top, moves, bonus, hit, last) = tdl::play_deep(&net, seed, base, stop, std::env::var_os("SEQ").is_some(), &up);
+                {
+                    let mut f = log.lock().unwrap();
+                    writeln!(f, "seed {} score {} top {} moves {} bonus {} reached_target {} minutes {:.1} board {}", seed, score, value(top), moves, bonus, hit as u8, t0.elapsed().as_secs_f64() / 60.0, cells(last)).unwrap();
+                    f.flush().unwrap();
+                }
+                Res { score, top, moves, bonus }
+            });
+        }
         Some("collect") => {
             let net = tdl::Net::load("weights.bin").expect("could not load weights");
             tdl::collect(&net, num(2, 10000), num(3, 2) as u32, num(4, 5_000_000), a.get(5).map(|s| s.as_str()).unwrap_or("starts.bin"));
@@ -187,7 +271,7 @@ fn main() {
             while g.moves < limit {
                 let p = if empties(g.board) <= 5 { plies } else { plies - 1 };
                 let t = Instant::now();
-                match net.search_par(g.board, g.hint.slice(), g.deck, p) {
+                match net.search_par(g.board, g.hint.slice(), g.deck, p, tdl::bk_of(&g)) {
                     Some((dir, _)) => g.step(dir),
                     None => break,
                 };
@@ -198,6 +282,6 @@ fn main() {
             println!("moves {}  mean {:.3}s  median {:.3}s  p90 {:.3}s  max {:.3}s  top {}", n, times.iter().sum::<f64>() / n as f64, times[n / 2], times[n * 9 / 10], times[n - 1], value(max_code(g.board)));
         }
         Some("train") => tdl::train(num(2, 300), num(3, 1), a.get(4).map(|s| s.as_str()).unwrap_or("weights.bin"), a.get(5).map(|s| s.as_str())),
-        _ => println!("tile3 selftest | random [games] [seed] | play [games] [depth] [seed] | train [seconds] [seed] [out] [resume-from] | bench [games] [plies] [seed] [weights] [late weights] | timing [plies] [moves] | collect [games] [plies] [seed] [out] | train-late [seconds] [seed] [out]"),
+        _ => println!("tile3 selftest | random [games] [seed] | play [games] [depth] [seed] | train [seconds] [seed] [out] [resume-from] | bench [games] [plies] [seed] [weights] [late weights] | timing [plies] [moves] | deep [games] [first seed] [base plies] [weights] [late weights] [log] [stop code] | collect [games] [plies] [seed] [out] | train-late [seconds] [seed] [out]"),
     }
 }
